@@ -23,6 +23,8 @@ pub struct OpenAiCodexProvider {
     client: &'static reqwest::Client,
     token_store: TokenStore,
     stream_transport: ProviderStreamTransport,
+    /// Optional reasoning effort level for models that support extended thinking.
+    reasoning_effort: Option<moltis_agents::model::ReasoningEffort>,
 }
 
 const CODEX_MODELS_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/models";
@@ -57,6 +59,21 @@ impl OpenAiCodexProvider {
             client: crate::shared_http_client(),
             token_store: TokenStore::new(),
             stream_transport,
+            reasoning_effort: None,
+        }
+    }
+
+    /// Apply `reasoning_effort` for the Responses API.
+    ///
+    /// Format: `"reasoning": { "effort": "high" }` (nested object).
+    fn apply_reasoning_effort(&self, body: &mut serde_json::Value) {
+        if let Some(effort) = self.reasoning_effort {
+            let effort_str = match effort {
+                moltis_agents::model::ReasoningEffort::Low => "low",
+                moltis_agents::model::ReasoningEffort::Medium => "medium",
+                moltis_agents::model::ReasoningEffort::High => "high",
+            };
+            body["reasoning"] = serde_json::json!({ "effort": effort_str });
         }
     }
 
@@ -671,6 +688,8 @@ impl LlmProvider for OpenAiCodexProvider {
             body["tool_choice"] = serde_json::json!("auto");
         }
 
+        self.apply_reasoning_effort(&mut body);
+
         trace!(body = %serde_json::to_string(&body).unwrap_or_default(), "openai-codex request body");
 
         let http_resp = self
@@ -854,6 +873,8 @@ impl LlmProvider for OpenAiCodexProvider {
                 body["tool_choice"] = serde_json::json!("auto");
             }
 
+            self.apply_reasoning_effort(&mut body);
+
             info!(
                 model = %self.model,
                 messages_count = messages.len(),
@@ -986,6 +1007,24 @@ impl LlmProvider for OpenAiCodexProvider {
                 }
             }
         })
+    }
+
+    fn reasoning_effort(&self) -> Option<moltis_agents::model::ReasoningEffort> {
+        self.reasoning_effort
+    }
+
+    fn with_reasoning_effort(
+        self: std::sync::Arc<Self>,
+        effort: moltis_agents::model::ReasoningEffort,
+    ) -> Option<std::sync::Arc<dyn LlmProvider>> {
+        Some(std::sync::Arc::new(Self {
+            model: self.model.clone(),
+            base_url: self.base_url.clone(),
+            client: self.client,
+            token_store: TokenStore::new(),
+            stream_transport: self.stream_transport,
+            reasoning_effort: Some(effort),
+        }))
     }
 }
 
@@ -1372,6 +1411,72 @@ mod tests {
         let models = parse_models_payload(&value);
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "gpt-5.3");
+    }
+
+    #[test]
+    fn apply_reasoning_effort_injects_nested_field() {
+        let provider = OpenAiCodexProvider {
+            model: "gpt-5.3-codex".to_string(),
+            base_url: "https://chatgpt.com/backend-api".to_string(),
+            client: crate::shared_http_client(),
+            token_store: TokenStore::new(),
+            stream_transport: ProviderStreamTransport::Sse,
+            reasoning_effort: Some(moltis_agents::model::ReasoningEffort::High),
+        };
+        let mut body = serde_json::json!({"model": "gpt-5.3-codex"});
+        provider.apply_reasoning_effort(&mut body);
+        assert_eq!(body["reasoning"]["effort"], "high");
+    }
+
+    #[test]
+    fn apply_reasoning_effort_skipped_when_none() {
+        let provider = OpenAiCodexProvider::new("gpt-5.3-codex".to_string());
+        let mut body = serde_json::json!({"model": "gpt-5.3-codex"});
+        provider.apply_reasoning_effort(&mut body);
+        assert!(body.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn with_reasoning_effort_creates_new_provider() {
+        use moltis_agents::model::ReasoningEffort;
+
+        let provider = OpenAiCodexProvider::new("gpt-5.3-codex".to_string());
+        assert!(provider.reasoning_effort().is_none());
+
+        let arc_provider: std::sync::Arc<OpenAiCodexProvider> = std::sync::Arc::new(provider);
+        let with_effort = arc_provider
+            .with_reasoning_effort(ReasoningEffort::Medium)
+            .expect("codex should support reasoning_effort");
+        assert_eq!(
+            with_effort.reasoning_effort(),
+            Some(ReasoningEffort::Medium)
+        );
+    }
+
+    #[test]
+    fn apply_reasoning_effort_all_levels() {
+        use moltis_agents::model::ReasoningEffort;
+
+        for (effort, expected) in [
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Medium, "medium"),
+            (ReasoningEffort::High, "high"),
+        ] {
+            let provider = OpenAiCodexProvider {
+                model: "gpt-5.3-codex".to_string(),
+                base_url: "https://chatgpt.com/backend-api".to_string(),
+                client: crate::shared_http_client(),
+                token_store: TokenStore::new(),
+                stream_transport: ProviderStreamTransport::Sse,
+                reasoning_effort: Some(effort),
+            };
+            let mut body = serde_json::json!({});
+            provider.apply_reasoning_effort(&mut body);
+            assert_eq!(
+                body["reasoning"]["effort"], expected,
+                "effort {effort:?} should produce \"{expected}\""
+            );
+        }
     }
 
     #[test]
